@@ -344,6 +344,48 @@ Then, to build the final optimized binaries, build the stage2-flang-bolt target:
 $ ninja stage2-flang-bolt
 ```
 
+## Propeller
+
+[Propeller](https://github.com/google/llvm-propeller) is a profile-guided,
+relinking optimizer for large binaries. Unlike BOLT, Propeller uses compiler and
+linker support (`-fbasic-block-address-map`, `-fbasic-block-sections=list=`, and
+`--symbol-ordering-file`) to perform fine-grained basic block and function
+layout optimizations.
+
+Building Clang with Propeller requires Linux `perf` with hardware branch
+sampling support (such as Intel LBR or ARM SPE) and the
+`generate_propeller_profiles` tool built from
+[google/llvm-propeller](https://github.com/google/llvm-propeller).
+
+To configure a ThinLTO + Propeller build of Clang without PGO, use
+`Propeller.cmake`:
+
+```console
+$ cmake -G Ninja <path to source>/llvm \
+    -C <path to source>/clang/cmake/caches/Propeller.cmake \
+    -DPATH_TO_GENERATE_PROPELLER_PROFILES=<path to generate_propeller_profiles>
+$ ninja propeller-opt-binary
+```
+
+To build a Clang binary optimized with the full FDO (PGO) + ThinLTO + Propeller
+pipeline, use `Propeller-PGO.cmake`:
+
+```console
+$ cmake -G Ninja <path to source>/llvm \
+    -C <path to source>/clang/cmake/caches/Propeller-PGO.cmake \
+    -DPATH_TO_GENERATE_PROPELLER_PROFILES=<path to generate_propeller_profiles>
+$ ninja stage2-propeller-opt-binary
+```
+
+On non-LBR systems (e.g., AMD or ARM SPE), override
+`-DPROPELLER_PERF_PROFILE_COLLECTION_PREFIX=...` and
+`-DCLANG_PROPELLER_PROFILE_TYPE=...` (such as `PERF_SPE`) as needed. The final
+optimized Clang binary is written under
+`propeller-artifacts/propeller-optimized-clang/bin/clang` (inside the stage2
+build directory for `Propeller-PGO.cmake`), and can also be installed or tested
+using `propeller-opt-install` / `stage2-propeller-opt-install` or
+`propeller-opt-check-clang` / `stage2-propeller-opt-check-clang`.
+
 ## 3-Stage Non-Determinism
 
 In the ancient lore of compilers, non-determinism is like the multi-headed hydra.

@@ -709,6 +709,95 @@ if(CLANG_STAGE)
   message(STATUS "Setting current clang stage to: ${CLANG_STAGE}")
 endif()
 
+# Validate Propeller prerequisites (`perf` branch sampling and
+# `generate_propeller_profiles`) upfront before bootstrap configuration so
+# multi-stage builds (Propeller-PGO.cmake) fail fast before building stage1/IR,
+# and normalize any relative PATH_TO_GENERATE_PROPELLER_PROFILES before it is
+# forwarded into nested bootstrap build directories.
+if ((CLANG_PROPELLER_INSTRUMENT AND NOT LLVM_BUILD_INSTRUMENTED) OR
+    BOOTSTRAP_BOOTSTRAP_CLANG_PROPELLER_INSTRUMENT)
+  find_program(PERF_EXECUTABLE perf)
+  if (NOT PERF_EXECUTABLE)
+    message(FATAL_ERROR "perf is not installed/available on this system")
+  endif()
+  if (DEFINED PROPELLER_PERF_PROFILE_COLLECTION_PREFIX AND
+      NOT "${PROPELLER_PERF_PROFILE_COLLECTION_PREFIX}" STREQUAL "")
+    set(_propeller_perf_prefix "${PROPELLER_PERF_PROFILE_COLLECTION_PREFIX}")
+  elseif (DEFINED BOOTSTRAP_BOOTSTRAP_PROPELLER_PERF_PROFILE_COLLECTION_PREFIX AND
+          NOT "${BOOTSTRAP_BOOTSTRAP_PROPELLER_PERF_PROFILE_COLLECTION_PREFIX}" STREQUAL "")
+    set(_propeller_perf_prefix "${BOOTSTRAP_BOOTSTRAP_PROPELLER_PERF_PROFILE_COLLECTION_PREFIX}")
+  else()
+    set(_propeller_perf_prefix "record -e cycles:u -j any,u -c 5000000")
+  endif()
+  set(_propeller_perf_args "${_propeller_perf_prefix}")
+  separate_arguments(_propeller_perf_args UNIX_COMMAND "${_propeller_perf_args}")
+  execute_process(
+    COMMAND ${PERF_EXECUTABLE} ${_propeller_perf_args} -o /dev/null -- true
+    RESULT_VARIABLE _propeller_perf_status
+    OUTPUT_QUIET
+    ERROR_QUIET
+  )
+  if (_propeller_perf_status)
+    message(FATAL_ERROR "perf with branch sampling (${_propeller_perf_prefix}) is not available on this system")
+  else()
+    message(STATUS "perf is available and supports branch sampling")
+  endif()
+
+  # Resolve `generate_propeller_profiles` from (1) an explicit absolute path,
+  # (2) a path relative to the current build directory, or (3) PATH.
+  set(_propeller_prof_gen_var "")
+  if (DEFINED PATH_TO_GENERATE_PROPELLER_PROFILES AND
+      NOT "${PATH_TO_GENERATE_PROPELLER_PROFILES}" STREQUAL "")
+    set(_propeller_prof_gen "${PATH_TO_GENERATE_PROPELLER_PROFILES}")
+    set(_propeller_prof_gen_var PATH_TO_GENERATE_PROPELLER_PROFILES)
+  elseif (DEFINED BOOTSTRAP_BOOTSTRAP_PATH_TO_GENERATE_PROPELLER_PROFILES AND
+          NOT "${BOOTSTRAP_BOOTSTRAP_PATH_TO_GENERATE_PROPELLER_PROFILES}" STREQUAL "")
+    set(_propeller_prof_gen "${BOOTSTRAP_BOOTSTRAP_PATH_TO_GENERATE_PROPELLER_PROFILES}")
+    set(_propeller_prof_gen_var BOOTSTRAP_BOOTSTRAP_PATH_TO_GENERATE_PROPELLER_PROFILES)
+  else()
+    set(_propeller_prof_gen "generate_propeller_profiles")
+  endif()
+  if (IS_ABSOLUTE "${_propeller_prof_gen}" AND
+      EXISTS "${_propeller_prof_gen}" AND
+      NOT IS_DIRECTORY "${_propeller_prof_gen}")
+    set(PROPELLER_PROFILE_GENERATOR "${_propeller_prof_gen}")
+  elseif (NOT IS_ABSOLUTE "${_propeller_prof_gen}" AND
+          EXISTS "${CMAKE_BINARY_DIR}/${_propeller_prof_gen}" AND
+          NOT IS_DIRECTORY "${CMAKE_BINARY_DIR}/${_propeller_prof_gen}")
+    get_filename_component(PROPELLER_PROFILE_GENERATOR
+      "${_propeller_prof_gen}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+  else()
+    find_program(PROPELLER_PROFILE_GENERATOR
+      NAMES "${_propeller_prof_gen}" generate_propeller_profiles
+    )
+  endif()
+  if (NOT PROPELLER_PROFILE_GENERATOR)
+    message(FATAL_ERROR
+      "generate_propeller_profiles is not installed/available at: '${_propeller_prof_gen}'. "
+      "Build it from https://github.com/google/llvm-propeller and pass "
+      "-DPATH_TO_GENERATE_PROPELLER_PROFILES=/path/to/generate_propeller_profiles to cmake.")
+  endif()
+  execute_process(
+    COMMAND ${PROPELLER_PROFILE_GENERATOR} --version
+    RESULT_VARIABLE _propeller_gen_prof_status
+    OUTPUT_QUIET
+    ERROR_QUIET
+  )
+  if (_propeller_gen_prof_status)
+    message(FATAL_ERROR
+      "generate_propeller_profiles failed to execute at: '${PROPELLER_PROFILE_GENERATOR}'. "
+      "Use -DPATH_TO_GENERATE_PROPELLER_PROFILES= during cmake to specify its location.")
+  else()
+    message(STATUS "generate_propeller_profiles is available: ${PROPELLER_PROFILE_GENERATOR}")
+  endif()
+  # Persist the resolved absolute path in cache so nested bootstrap stages
+  # running in deeper build subdirectories still resolve the same binary.
+  if (_propeller_prof_gen_var AND NOT IS_ABSOLUTE "${${_propeller_prof_gen_var}}")
+    set(${_propeller_prof_gen_var} "${PROPELLER_PROFILE_GENERATOR}" CACHE STRING "" FORCE)
+  endif()
+  unset(_propeller_prof_gen_var)
+endif()
+
 if (CLANG_ENABLE_BOOTSTRAP)
   include(ExternalProject)
 
@@ -924,6 +1013,44 @@ if (CLANG_ENABLE_BOOTSTRAP)
     set(LTO_RANLIB)
   endif()
 
+  # Ensure stage2-instrumented retains -funique-internal-linkage-names even if
+  # the user overrides BOOTSTRAP_CMAKE_{C,CXX}_FLAGS after `-C Propeller-PGO.cmake`.
+  if (BOOTSTRAP_BOOTSTRAP_CLANG_PROPELLER_INSTRUMENT AND BOOTSTRAP_LLVM_BUILD_INSTRUMENTED)
+    foreach(_propeller_flag_var BOOTSTRAP_CMAKE_C_FLAGS BOOTSTRAP_CMAKE_CXX_FLAGS)
+      if(DEFINED ${_propeller_flag_var} AND NOT "${${_propeller_flag_var}}" STREQUAL "")
+        if(NOT "${${_propeller_flag_var}}" MATCHES "(^| )-funique-internal-linkage-names( |$)")
+          set(${_propeller_flag_var}
+            "${${_propeller_flag_var}} -funique-internal-linkage-names"
+            CACHE STRING "" FORCE)
+        endif()
+      else()
+        set(${_propeller_flag_var} "-funique-internal-linkage-names" CACHE STRING "" FORCE)
+      endif()
+    endforeach()
+    unset(_propeller_flag_var)
+  endif()
+
+  # Forward user Propeller overrides through both stage1 -> stage2-instrumented
+  # and stage2-instrumented -> stage2 regardless of `-C`/`-D` flag order on CLI
+  # (since `-C` caches execute before trailing `-D` flags are parsed).
+  if (CLANG_PROPELLER_INSTRUMENT OR
+      BOOTSTRAP_CLANG_PROPELLER_INSTRUMENT OR
+      BOOTSTRAP_BOOTSTRAP_CLANG_PROPELLER_INSTRUMENT)
+    list(APPEND CLANG_BOOTSTRAP_PASSTHROUGH
+      PATH_TO_GENERATE_PROPELLER_PROFILES
+      PROPELLER_PERF_PROFILE_COLLECTION_PREFIX
+      CLANG_PROPELLER_PROFILE_TYPE
+      CLANG_PROPELLER_ENABLE_LTO
+      CLANG_PROPELLER_INSTRUMENT_PROJECTS
+      CLANG_PROPELLER_PROFILING_PROJECTS
+      CLANG_PROPELLER_PROFILING_TARGETS
+      CLANG_PROPELLER_TARGETS_TO_BUILD
+      CLANG_PROPELLER_EXTRA_CMAKE_CC_FLAGS
+      CLANG_PROPELLER_EXTRA_CMAKE_LINKER_FLAGS
+      CLANG_ENABLE_CIR)
+    list(REMOVE_DUPLICATES CLANG_BOOTSTRAP_PASSTHROUGH)
+  endif()
+
   # Populate the passthrough variables
   foreach(variableName ${CLANG_BOOTSTRAP_PASSTHROUGH} ${_BOOTSTRAP_DEFAULT_PASSTHROUGH})
     if(DEFINED ${variableName})
@@ -1039,6 +1166,389 @@ if (CLANG_ENABLE_BOOTSTRAP)
     endif()
 
     ExternalProject_Add_StepTargets(${NEXT_CLANG_STAGE} ${target})
+  endforeach()
+endif()
+
+# Set up the 3-step Propeller build pipeline (labels -> profile collection ->
+# optimized) via ExternalProject. Guarded by `NOT LLVM_BUILD_INSTRUMENTED` so
+# that when PGO-stage2-instrumented.cmake includes Propeller.cmake, only stage2
+# (not stage2-instrumented) instantiates Propeller sub-builds.
+if (CLANG_PROPELLER_INSTRUMENT AND NOT LLVM_BUILD_INSTRUMENTED)
+  set(PROPELLER_ARTIFACTS_DIR ${CMAKE_CURRENT_BINARY_DIR}/propeller-artifacts)
+  set(PROPELLER_PROFILES_DIR ${PROPELLER_ARTIFACTS_DIR}/profiles)
+  set(PROPELLER_INSTRUMENTED_BINARY_DIR ${PROPELLER_ARTIFACTS_DIR}/propeller-instrumented-clang)
+  set(PROPELLER_PROFILING_BINARY_DIR ${PROPELLER_ARTIFACTS_DIR}/propeller-profile-collection-run)
+  set(PROPELLER_OPTIMIZED_BINARY_DIR ${PROPELLER_ARTIFACTS_DIR}/propeller-optimized-clang)
+  set(CLANG_PROPELLER_LABELS ${PROPELLER_INSTRUMENTED_BINARY_DIR}/bin/clang${CMAKE_EXECUTABLE_SUFFIX})
+  set(CLANG_PROPELLER_LABELS_BINARY ${PROPELLER_INSTRUMENTED_BINARY_DIR}/bin/clang-${CLANG_EXECUTABLE_VERSION}${CMAKE_EXECUTABLE_SUFFIX})
+  set(CLANGXX_PROPELLER_LABELS ${PROPELLER_INSTRUMENTED_BINARY_DIR}/bin/clang++${CMAKE_EXECUTABLE_SUFFIX})
+  set(PROPELLER_PERF_DATA ${PROPELLER_PROFILES_DIR}/propeller_perf.data)
+  set(PROPELLER_CLUSTER_FILE ${PROPELLER_PROFILES_DIR}/cc_profile.txt)
+  set(PROPELLER_SYMORDER_FILE ${PROPELLER_PROFILES_DIR}/ld_profile.txt)
+
+  if (DEFINED CLANG_PROPELLER_PROFILE_TYPE AND NOT "${CLANG_PROPELLER_PROFILE_TYPE}" STREQUAL "")
+    set(PROPELLER_PROFILE_TYPE "${CLANG_PROPELLER_PROFILE_TYPE}")
+  else()
+    set(PROPELLER_PROFILE_TYPE "PERF_LBR")
+  endif()
+
+  # Normalize project, profiling workload, and target settings with defaults
+  # matching standalone Clang Propeller optimization.
+  if (DEFINED CLANG_PROPELLER_INSTRUMENT_PROJECTS AND NOT "${CLANG_PROPELLER_INSTRUMENT_PROJECTS}" STREQUAL "")
+    set(_propeller_instrument_projects_raw "${CLANG_PROPELLER_INSTRUMENT_PROJECTS}")
+  else()
+    set(_propeller_instrument_projects_raw "clang")
+  endif()
+  if (DEFINED CLANG_PROPELLER_PROFILING_PROJECTS AND NOT "${CLANG_PROPELLER_PROFILING_PROJECTS}" STREQUAL "")
+    set(_propeller_profiling_projects_raw "${CLANG_PROPELLER_PROFILING_PROJECTS}")
+  else()
+    set(_propeller_profiling_projects_raw "clang")
+  endif()
+  if (DEFINED CLANG_PROPELLER_PROFILING_TARGETS AND NOT "${CLANG_PROPELLER_PROFILING_TARGETS}" STREQUAL "")
+    set(_propeller_profiling_targets "${CLANG_PROPELLER_PROFILING_TARGETS}")
+  else()
+    set(_propeller_profiling_targets "${_propeller_profiling_projects_raw}")
+  endif()
+  if (DEFINED CLANG_PROPELLER_TARGETS_TO_BUILD AND NOT "${CLANG_PROPELLER_TARGETS_TO_BUILD}" STREQUAL "")
+    set(_propeller_targets_to_build_raw "${CLANG_PROPELLER_TARGETS_TO_BUILD}")
+  else()
+    set(_propeller_targets_to_build_raw "${LLVM_TARGETS_TO_BUILD}")
+  endif()
+
+  # ExternalProject uses LIST_SEPARATOR `|` to pass semicolon-separated lists.
+  string(REPLACE ";" "|" _propeller_instrument_projects "${_propeller_instrument_projects_raw}")
+  string(REPLACE ";" "|" _propeller_profiling_projects "${_propeller_profiling_projects_raw}")
+  string(REPLACE ";" "|" _propeller_targets_to_build "${_propeller_targets_to_build_raw}")
+
+  set(PROPELLER_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+  if (NOT PROPELLER_BUILD_TYPE)
+    set(PROPELLER_BUILD_TYPE "Release")
+  endif()
+
+  # Inherit parent LLVM_ENABLE_LTO (e.g., THIN under Propeller-PGO stage2) if
+  # enabled, otherwise use CLANG_PROPELLER_ENABLE_LTO (THIN in Propeller.cmake).
+  set(PROPELLER_LTO "")
+  if (LLVM_ENABLE_LTO)
+    set(PROPELLER_LTO "${LLVM_ENABLE_LTO}")
+  elseif (CLANG_PROPELLER_ENABLE_LTO)
+    set(PROPELLER_LTO "${CLANG_PROPELLER_ENABLE_LTO}")
+  endif()
+
+  # Reuse the stage1 toolchain directly when already inside a Clang-built
+  # bootstrap stage (e.g. stage2 under Propeller-PGO) to avoid building another
+  # intermediate clang before clang-propeller-labels.
+  if (CLANG_STAGE AND NOT CLANG_STAGE STREQUAL "stage1" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set(PROPELLER_C_COMPILER ${CMAKE_C_COMPILER})
+    set(PROPELLER_CXX_COMPILER ${CMAKE_CXX_COMPILER})
+    set(PROPELLER_ASM_COMPILER ${CMAKE_ASM_COMPILER})
+    set(PROPELLER_AR ${CMAKE_AR})
+    set(PROPELLER_RANLIB ${CMAKE_RANLIB})
+    set(_propeller_toolchain_deps "")
+  else()
+    set(PROPELLER_C_COMPILER ${LLVM_RUNTIME_OUTPUT_INTDIR}/clang${CMAKE_EXECUTABLE_SUFFIX})
+    set(PROPELLER_CXX_COMPILER ${LLVM_RUNTIME_OUTPUT_INTDIR}/clang++${CMAKE_EXECUTABLE_SUFFIX})
+    set(PROPELLER_ASM_COMPILER ${LLVM_RUNTIME_OUTPUT_INTDIR}/clang${CMAKE_EXECUTABLE_SUFFIX})
+    set(PROPELLER_AR ${LLVM_RUNTIME_OUTPUT_INTDIR}/llvm-ar${CMAKE_EXECUTABLE_SUFFIX})
+    set(PROPELLER_RANLIB ${LLVM_RUNTIME_OUTPUT_INTDIR}/llvm-ranlib${CMAKE_EXECUTABLE_SUFFIX})
+    add_custom_target(clang-propeller-deps DEPENDS clang)
+    if (PROPELLER_LTO)
+      add_dependencies(clang-propeller-deps llvm-ar llvm-ranlib)
+    endif()
+    if ("lld" IN_LIST LLVM_ENABLE_PROJECTS)
+      add_dependencies(clang-propeller-deps lld)
+    endif()
+    set(_propeller_toolchain_deps clang-propeller-deps)
+  endif()
+
+  set(_propeller_common_cmake_args
+    -DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}
+    -DCMAKE_C_COMPILER=${PROPELLER_C_COMPILER}
+    -DCMAKE_CXX_COMPILER=${PROPELLER_CXX_COMPILER}
+    -DCMAKE_ASM_COMPILER=${PROPELLER_ASM_COMPILER}
+    -DCMAKE_ASM_COMPILER_ID=Clang
+    -DCMAKE_BUILD_TYPE=${PROPELLER_BUILD_TYPE}
+    -DCLANG_EXECUTABLE_VERSION=${CLANG_EXECUTABLE_VERSION}
+    -DLLVM_ENABLE_PROJECTS=${_propeller_instrument_projects}
+    -DLLVM_TARGETS_TO_BUILD=${_propeller_targets_to_build}
+  )
+  if (PROPELLER_LTO)
+    list(APPEND _propeller_common_cmake_args
+      -DLLVM_ENABLE_LTO=${PROPELLER_LTO}
+      -DCMAKE_AR=${PROPELLER_AR}
+      -DCMAKE_RANLIB=${PROPELLER_RANLIB}
+    )
+  endif()
+  # Pass an explicit `-fuse-ld=...` in CMAKE_*_LINKER_FLAGS in addition to
+  # `-DLLVM_ENABLE_LLD=ON` / `-DLLVM_USE_LINKER=...`. HandleLLVMOptions.cmake
+  # only adds `-fuse-ld=lld` after `project(LLVM)`, so CMakeTestCCompiler would
+  # otherwise invoke the system default linker (e.g. ld.bfd), which rejects
+  # LLD-only Propeller flags such as `--lto-basic-block-address-map`.
+  set(_propeller_linker_flag "")
+  if (LLVM_USE_LINKER)
+    if (UNIX AND NOT APPLE)
+      set(_propeller_linker_flag "-fuse-ld=${LLVM_USE_LINKER}")
+    endif()
+    list(APPEND _propeller_common_cmake_args -DLLVM_USE_LINKER=${LLVM_USE_LINKER})
+  elseif (LLVM_ENABLE_LLD OR "lld" IN_LIST LLVM_ENABLE_PROJECTS OR PROPELLER_LTO)
+    if (UNIX AND NOT APPLE)
+      set(_propeller_linker_flag "-fuse-ld=lld")
+    endif()
+    list(APPEND _propeller_common_cmake_args -DLLVM_ENABLE_LLD=ON)
+  endif()
+  # Under Propeller-PGO.cmake, propagate the stage2-instrumented PGO profile
+  # into both the annotated (labels) and optimized Propeller builds.
+  if (LLVM_PROFDATA_FILE)
+    list(APPEND _propeller_common_cmake_args -DLLVM_PROFDATA_FILE=${LLVM_PROFDATA_FILE})
+  endif()
+  foreach(_propeller_var
+      CMAKE_MAKE_PROGRAM
+      LLVM_OPTIMIZED_TABLEGEN
+      LLVM_ENABLE_ASSERTIONS
+      LLVM_PARALLEL_COMPILE_JOBS
+      LLVM_PARALLEL_LINK_JOBS
+      LLVM_RAM_PER_COMPILE_JOB
+      LLVM_RAM_PER_LINK_JOB
+      LLVM_USE_RELATIVE_PATHS_IN_FILES
+      CLANG_ENABLE_CIR
+      CLANG_VENDOR
+      CLANG_REPOSITORY_STRING)
+    if (DEFINED ${_propeller_var} AND NOT "${${_propeller_var}}" STREQUAL "")
+      list(APPEND _propeller_common_cmake_args -D${_propeller_var}=${${_propeller_var}})
+    endif()
+  endforeach()
+
+  # Step 1 target: build a Propeller-annotated binary with basic block address maps.
+  add_custom_target(propeller-labels
+    COMMENT "Creating Propeller Annotated Binary"
+    DEPENDS clang-propeller-labels-build
+  )
+
+  # Step 2b: convert hardware LBR/SPE samples to Propeller compiler (`cc_profile`)
+  # and linker (`ld_profile`) layout profiles via `generate_propeller_profiles`.
+  add_custom_command(OUTPUT ${PROPELLER_CLUSTER_FILE} ${PROPELLER_SYMORDER_FILE}
+    DEPENDS clang-propeller-profiles-build ${PROPELLER_PERF_DATA}
+    COMMAND ${PROPELLER_PROFILE_GENERATOR}
+            --binary=${CLANG_PROPELLER_LABELS_BINARY}
+            --profile=${PROPELLER_PERF_DATA}
+            --profile_type=${PROPELLER_PROFILE_TYPE}
+            --cc_profile=${PROPELLER_CLUSTER_FILE}
+            --ld_profile=${PROPELLER_SYMORDER_FILE}
+    VERBATIM
+  )
+
+  # Step 2 target: generate Propeller profiles by sampling a Clang build and
+  # converting the recorded samples into layout profiles.
+  add_custom_target(propeller-gen-profiles
+    COMMENT "Generating Propeller Profiles"
+    DEPENDS ${PROPELLER_CLUSTER_FILE} ${PROPELLER_SYMORDER_FILE}
+  )
+
+  # Step 3 target: build the final Propeller-optimized Clang binary.
+  add_custom_target(propeller-opt-binary
+    COMMENT "Generating Propeller Optimized Clang"
+    DEPENDS clang-propeller-optimized-build
+  )
+
+  set(build_configuration "$<CONFIG>")
+  include(ExternalProject)
+
+  # Annotated build flags:
+  # - `-fbasic-block-address-map` (and `--lto-basic-block-address-map` for LTO)
+  #   emits the `.llvm_bb_addr_map` metadata needed by generate_propeller_profiles.
+  # - `-funique-internal-linkage-names` disambiguates internal-linkage functions
+  #   across translation units so profile entries map back cleanly in step 3.
+  # - `-Wl,--build-id` lets generate_propeller_profiles match perf.data MMAPs.
+  set(CLANG_PROPELLER_INSTRUMENT_CMAKE_CC_FLAGS
+    "-fbasic-block-address-map -funique-internal-linkage-names")
+  if (CLANG_PROPELLER_EXTRA_CMAKE_CC_FLAGS)
+    string(APPEND CLANG_PROPELLER_INSTRUMENT_CMAKE_CC_FLAGS
+      " ${CLANG_PROPELLER_EXTRA_CMAKE_CC_FLAGS}")
+  endif()
+  set(CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS "-Wl,--build-id")
+  if (_propeller_linker_flag)
+    string(PREPEND CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS "${_propeller_linker_flag} ")
+  endif()
+  if (PROPELLER_LTO)
+    string(APPEND CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS
+      " -Wl,--lto-basic-block-address-map")
+  endif()
+  if (CLANG_PROPELLER_EXTRA_CMAKE_LINKER_FLAGS)
+    string(APPEND CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS
+      " ${CLANG_PROPELLER_EXTRA_CMAKE_LINKER_FLAGS}")
+  endif()
+
+  # Disable tests/examples/docs in the intermediate labels sub-build since
+  # this binary is only used to collect hardware branch samples.
+  ExternalProject_Add(clang-propeller-labels
+    DEPENDS ${_propeller_toolchain_deps}
+    PREFIX clang-propeller-labels
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}
+    STAMP_DIR ${PROPELLER_ARTIFACTS_DIR}/stamps/propeller-instrumented-clang-stamps/
+    BINARY_DIR ${PROPELLER_INSTRUMENTED_BINARY_DIR}
+    EXCLUDE_FROM_ALL 1
+    CMAKE_ARGS
+      ${_propeller_common_cmake_args}
+      -DCMAKE_C_FLAGS=${CLANG_PROPELLER_INSTRUMENT_CMAKE_CC_FLAGS}
+      -DCMAKE_CXX_FLAGS=${CLANG_PROPELLER_INSTRUMENT_CMAKE_CC_FLAGS}
+      -DCMAKE_EXE_LINKER_FLAGS=${CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS}
+      -DCMAKE_SHARED_LINKER_FLAGS=${CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS}
+      -DCMAKE_MODULE_LINKER_FLAGS=${CLANG_PROPELLER_INSTRUMENT_CMAKE_LINKER_FLAGS}
+      -DLLVM_INCLUDE_TESTS=OFF
+      -DLLVM_INCLUDE_EXAMPLES=OFF
+      -DLLVM_INCLUDE_DOCS=OFF
+    BUILD_COMMAND ${CMAKE_COMMAND} --build ${PROPELLER_INSTRUMENTED_BINARY_DIR}
+                                   --config ${build_configuration}
+                                   --target ${_propeller_instrument_projects_raw}
+    INSTALL_COMMAND ""
+    STEP_TARGETS configure build
+    USES_TERMINAL_CONFIGURE 1
+    USES_TERMINAL_BUILD 1
+    USES_TERMINAL_INSTALL 1
+    LIST_SEPARATOR |
+  )
+
+  set(_propeller_profiling_extra_args)
+  foreach(_propeller_var
+      CMAKE_MAKE_PROGRAM
+      LLVM_PARALLEL_COMPILE_JOBS
+      LLVM_PARALLEL_LINK_JOBS
+      LLVM_RAM_PER_COMPILE_JOB
+      LLVM_RAM_PER_LINK_JOB
+      CLANG_ENABLE_CIR)
+    if (DEFINED ${_propeller_var} AND NOT "${${_propeller_var}}" STREQUAL "")
+      list(APPEND _propeller_profiling_extra_args -D${_propeller_var}=${${_propeller_var}})
+    endif()
+  endforeach()
+
+  # Step 2a: clean and rebuild Clang under `perf` using the Propeller-annotated
+  # compiler from step 1 so `propeller_perf.data` captures representative hot
+  # compiler execution paths. `clean` precedes `perf` so incremental rebuilds
+  # still record a full sample set.
+  ExternalProject_Add(clang-propeller-profiles
+    DEPENDS propeller-labels
+    PREFIX clang-propeller-profiles
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}
+    STAMP_DIR ${PROPELLER_ARTIFACTS_DIR}/stamps/propeller-profiles-clang-stamps/
+    BINARY_DIR ${PROPELLER_PROFILING_BINARY_DIR}
+    EXCLUDE_FROM_ALL 1
+    CMAKE_ARGS
+      ${_propeller_profiling_extra_args}
+      -DCMAKE_C_COMPILER=${CLANG_PROPELLER_LABELS}
+      -DCMAKE_CXX_COMPILER=${CLANGXX_PROPELLER_LABELS}
+      -DCMAKE_ASM_COMPILER=${CLANG_PROPELLER_LABELS}
+      -DCMAKE_ASM_COMPILER_ID=Clang
+      -DCMAKE_BUILD_TYPE=Release
+      -DLLVM_ENABLE_PROJECTS=${_propeller_profiling_projects}
+      -DLLVM_TARGETS_TO_BUILD=${_propeller_targets_to_build}
+      -DLLVM_INCLUDE_TESTS=OFF
+      -DLLVM_INCLUDE_EXAMPLES=OFF
+      -DLLVM_INCLUDE_DOCS=OFF
+    BUILD_COMMAND ${CMAKE_COMMAND} -E make_directory ${PROPELLER_PROFILES_DIR}
+          COMMAND ${CMAKE_COMMAND} --build ${PROPELLER_PROFILING_BINARY_DIR}
+                                   --config ${build_configuration}
+                                   --target clean
+          COMMAND ${PERF_EXECUTABLE} ${_propeller_perf_args} -o ${PROPELLER_PERF_DATA} --
+                  ${CMAKE_COMMAND} --build ${PROPELLER_PROFILING_BINARY_DIR}
+                                   --config ${build_configuration}
+                                   --target ${_propeller_profiling_targets}
+    BUILD_BYPRODUCTS ${PROPELLER_PERF_DATA}
+    INSTALL_COMMAND ""
+    STEP_TARGETS configure build
+    USES_TERMINAL_CONFIGURE 1
+    USES_TERMINAL_BUILD 1
+    LIST_SEPARATOR |
+  )
+
+  # Optimized build flags:
+  # - `-fbasic-block-sections=list=...` (and `--lto-basic-block-sections=` for
+  #   LTO) splits and clusters basic blocks using `cc_profile.txt`.
+  # - `--symbol-ordering-file=` orders functions/sections using `ld_profile.txt`.
+  # - `-Wl,-z,keep-text-section-prefix` preserves `.text.hot`/`.text.split`/
+  #   `.text.unlikely` section prefixes in LLD after symbol ordering.
+  # - `--no-warn-symbol-ordering` suppresses noise for symbols absent when
+  #   linking helper/test binaries against profiled libraries.
+  set(CLANG_PROPELLER_OPTIMIZED_CMAKE_CC_FLAGS
+    "-fbasic-block-sections=list=${PROPELLER_CLUSTER_FILE} -funique-internal-linkage-names")
+  if (CLANG_PROPELLER_EXTRA_CMAKE_CC_FLAGS)
+    string(APPEND CLANG_PROPELLER_OPTIMIZED_CMAKE_CC_FLAGS
+      " ${CLANG_PROPELLER_EXTRA_CMAKE_CC_FLAGS}")
+  endif()
+  set(CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS
+    "-Wl,--symbol-ordering-file=${PROPELLER_SYMORDER_FILE} -Wl,--no-warn-symbol-ordering -Wl,-z,keep-text-section-prefix")
+  if (_propeller_linker_flag)
+    string(PREPEND CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS "${_propeller_linker_flag} ")
+  endif()
+  if (PROPELLER_LTO)
+    string(APPEND CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS
+      " -Wl,--lto-basic-block-sections=${PROPELLER_CLUSTER_FILE}")
+  endif()
+  if (CLANG_PROPELLER_EXTRA_CMAKE_LINKER_FLAGS)
+    string(APPEND CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS
+      " ${CLANG_PROPELLER_EXTRA_CMAKE_LINKER_FLAGS}")
+  endif()
+
+  set(_propeller_optimized_extra_args)
+  if (DEFINED LLVM_INSTALL_TOOLCHAIN_ONLY)
+    list(APPEND _propeller_optimized_extra_args
+      -DLLVM_INSTALL_TOOLCHAIN_ONLY=${LLVM_INSTALL_TOOLCHAIN_ONLY})
+  endif()
+  if (DEFINED LLVM_DISTRIBUTION_COMPONENTS AND NOT "${LLVM_DISTRIBUTION_COMPONENTS}" STREQUAL "")
+    string(REPLACE ";" "|" _propeller_dist_components "${LLVM_DISTRIBUTION_COMPONENTS}")
+    list(APPEND _propeller_optimized_extra_args
+      -DLLVM_DISTRIBUTION_COMPONENTS=${_propeller_dist_components})
+  endif()
+
+  # Step 3: rebuild the final Clang using the exact same stage1 compiler and PGO
+  # profile as step 1, applying the generated Propeller layout profiles.
+  ExternalProject_Add(clang-propeller-optimized
+    DEPENDS ${_propeller_toolchain_deps} propeller-gen-profiles
+    PREFIX clang-propeller-optimized
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}
+    STAMP_DIR ${PROPELLER_ARTIFACTS_DIR}/stamps/propeller-optimized-clang-stamps/
+    BINARY_DIR ${PROPELLER_OPTIMIZED_BINARY_DIR}
+    EXCLUDE_FROM_ALL 1
+    CMAKE_ARGS
+      ${_propeller_common_cmake_args}
+      ${_propeller_optimized_extra_args}
+      -DCMAKE_C_FLAGS=${CLANG_PROPELLER_OPTIMIZED_CMAKE_CC_FLAGS}
+      -DCMAKE_CXX_FLAGS=${CLANG_PROPELLER_OPTIMIZED_CMAKE_CC_FLAGS}
+      -DCMAKE_EXE_LINKER_FLAGS=${CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS}
+      -DCMAKE_SHARED_LINKER_FLAGS=${CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS}
+      -DCMAKE_MODULE_LINKER_FLAGS=${CLANG_PROPELLER_OPTIMIZED_CMAKE_LINKER_FLAGS}
+    BUILD_COMMAND ${CMAKE_COMMAND} --build ${PROPELLER_OPTIMIZED_BINARY_DIR}
+                                   --config ${build_configuration}
+                                   --target ${_propeller_instrument_projects_raw}
+    INSTALL_COMMAND ""
+    STEP_TARGETS configure build
+    USES_TERMINAL_CONFIGURE 1
+    USES_TERMINAL_BUILD 1
+    USES_TERMINAL_INSTALL 1
+    LIST_SEPARATOR |
+  )
+
+  # Expose install, distribution, and test-suite targets from the final
+  # Propeller-optimized sub-build (mirroring CLANG_ENABLE_BOOTSTRAP).
+  set_target_properties(clang-propeller-optimized PROPERTIES _EP_really-install_EXCLUDE_FROM_MAIN On)
+  ExternalProject_Add_Step(clang-propeller-optimized really-install
+    COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target install
+    COMMENT "Performing install step for 'clang-propeller-optimized'"
+    DEPENDEES build
+    USES_TERMINAL 1
+  )
+  ExternalProject_Add_StepTargets(clang-propeller-optimized really-install)
+  add_custom_target(propeller-opt-install DEPENDS clang-propeller-optimized-really-install)
+
+  foreach(target distribution install-distribution check-clang check-llvm check-all)
+    ExternalProject_Add_Step(clang-propeller-optimized ${target}
+      COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target ${target}
+      COMMENT "Performing ${target} for 'clang-propeller-optimized'"
+      DEPENDEES configure
+      ALWAYS ON
+      EXCLUDE_FROM_MAIN ON
+      USES_TERMINAL 1
+    )
+    ExternalProject_Add_StepTargets(clang-propeller-optimized ${target})
+    add_custom_target(propeller-opt-${target} DEPENDS clang-propeller-optimized-${target})
   endforeach()
 endif()
 

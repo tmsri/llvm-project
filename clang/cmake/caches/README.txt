@@ -72,3 +72,33 @@ You can then run "ninja stage3-clang" to build stage1, stage2 and stage3 clangs.
 
 This is useful for finding non-determinism the compiler by verifying that stage2
 and stage3 are identical.
+
+Propeller & Propeller-PGO
+-------------------------
+
+These cache files configure Clang builds optimized with Propeller
+(https://github.com/google/llvm-propeller) and ThinLTO, with or without PGO/FDO.
+Propeller profile collection requires Linux `perf` with hardware branch sampling
+support (e.g. Intel LBR or ARM SPE) and `generate_propeller_profiles` built from
+https://github.com/google/llvm-propeller.
+
+To build Clang with ThinLTO + Propeller (without PGO):
+
+cmake -G Ninja \
+  -DPATH_TO_GENERATE_PROPELLER_PROFILES=<path to generate_propeller_profiles> \
+  -C <path to clang>/cmake/caches/Propeller.cmake \
+  <path to llvm>
+ninja propeller-opt-binary
+
+To build Clang with FDO (PGO) + ThinLTO + Propeller:
+
+cmake -G Ninja \
+  -DPATH_TO_GENERATE_PROPELLER_PROFILES=<path to generate_propeller_profiles> \
+  -C <path to clang>/cmake/caches/Propeller-PGO.cmake \
+  <path to llvm>
+ninja stage2-propeller-opt-binary
+
+The optimized binary will be generated under
+`propeller-artifacts/propeller-optimized-clang/bin/clang` (inside the stage2
+build directory for `Propeller-PGO.cmake`), or can be installed via
+`propeller-opt-install` / `stage2-propeller-opt-install`.
